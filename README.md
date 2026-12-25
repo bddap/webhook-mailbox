@@ -17,9 +17,9 @@ otherwise the sender gets a 404 and the body is dropped. Delivery is best-effort
 before the webhook can fire. For 5 seconds after a mailbox delivers, a webhook to it with nobody
 watching is held open for up to 5 seconds until the client watches again, so a client that
 re-watches right away misses nothing in between. The sender's 200 still means the hook reached
-a watcher. A watch waits for as long as its connection stays open; closing the connection ends
-it. While the service is at its limit of waiting watches and hooks, a new one gets a 429. Hook
-bodies are limited to 4 KiB; a larger one gets a 413.
+a watcher. Closing the connection ends a watch, and `webhook-mailbox.com` ends one with a 524
+after 10 minutes; watch again. While the service is at its limit of waiting watches and hooks, a
+new one gets a 429. Hook bodies are limited to 4 KiB; a larger one gets a 413.
 
 When the service restarts, every waiting watch and hook ends with a 503 and a `Retry-After`
 header; send it again. Some proxies turn that 503 into a 504, so treat either as "try again". A
@@ -48,7 +48,7 @@ while True:
         "https://webhook-mailbox.com/api/watch/",
         headers={"Authorization": "Bearer " + mailbox.hex()},
     )
-    if message.status_code not in (503, 504):
+    if message.status_code not in (503, 504, 524):
         break
     time.sleep(int(message.headers.get("Retry-After", 1)))
 ```
@@ -67,9 +67,9 @@ That said, this app is live at `https://webhook-mailbox.com/api`. You can try it
 Licensed under either of
 
  * Apache License, Version 2.0
-   ([LICENSE-APACHE](LICENSE-APACHE) or http://www.apache.org/licenses/LICENSE-2.0)
+   (http://www.apache.org/licenses/LICENSE-2.0)
  * MIT license
-   ([LICENSE-MIT](LICENSE-MIT) or http://opensource.org/licenses/MIT)
+   (http://opensource.org/licenses/MIT)
 
 at your option.
 
