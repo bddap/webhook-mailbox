@@ -14,4 +14,4 @@ tokio = { version = "1.53.2", features = ["macros", "net", "rt-multi-thread", "s
 
 [dev-dependencies]
 rand = "0.8.5"
-tokio = { version = "1.53.2", features = ["io-util"] }
+tokio = { version = "1.53.2", features = ["io-util", "test-util"] }

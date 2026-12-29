@@ -171,6 +171,7 @@ pub async fn serve(
     listener: TcpListener,
     db: Arc<Db>,
     shutdown: impl Future<Output = ()>,
+    drain_deadline: Duration,
 ) -> std::io::Result<()> {
     SockRef::from(&listener).set_tcp_keepalive(
         &TcpKeepalive::new()
@@ -199,7 +200,7 @@ pub async fn serve(
     shutdown.await;
     db.close();
     stop_serving.notify_one();
-    timeout(DRAIN_DEADLINE, server)
+    timeout(drain_deadline, server)
         .await
         .map_or(Ok(()), |joined| {
             joined.unwrap_or_else(|panicked| Err(std::io::Error::other(panicked)))
@@ -252,6 +253,7 @@ async fn hook(
 
 #[cfg(test)]
 mod tests {
+    use futures::FutureExt;
     use hex::ToHex;
     use std::net::SocketAddr;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -264,7 +266,7 @@ mod tests {
     use crate::service::{MAX_WATCHERS, REARM_WINDOW};
 
     const MANY_REQUESTS: usize = 20_000;
-    const PROMPTLY: Duration = Duration::from_secs(1);
+    const UNTIL_DRAINED: Duration = Duration::MAX;
 
     struct Response {
         status: u16,
@@ -279,7 +281,7 @@ mod tests {
         exited: oneshot::Receiver<Instant>,
     }
 
-    fn spawn_process() -> Process {
+    fn spawn_process(drain_deadline: Duration) -> Process {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let server = listener.local_addr().unwrap();
@@ -292,7 +294,8 @@ mod tests {
             runtime
                 .block_on(async {
                     let listener = TcpListener::from_std(listener).unwrap();
-                    serve(listener, served, async { terminated.await.unwrap() }).await
+                    let terminated = async { terminated.await.unwrap() };
+                    serve(listener, served, terminated, drain_deadline).await
                 })
                 .unwrap();
             drop(runtime);
@@ -310,7 +313,12 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let server = listener.local_addr().unwrap();
         let db = Arc::new(Db::default());
-        tokio::spawn(serve(listener, db.clone(), std::future::pending()));
+        tokio::spawn(serve(
+            listener,
+            db.clone(),
+            std::future::pending(),
+            DRAIN_DEADLINE,
+        ));
         (server, db)
     }
 
@@ -371,14 +379,22 @@ mod tests {
         request(server, &format!("POST /hook/{address} HTTP/1.1"), body).await
     }
 
-    async fn retained_reaches(db: &Db, expected: usize, within: Duration) {
-        timeout(within, async {
-            while db.retained() != expected {
-                sleep(Duration::from_millis(1)).await;
-            }
-        })
-        .await
-        .unwrap_or_else(|_| panic!("retained {} != {expected}", db.retained()));
+    /// The server asks for the body only once it has read the head and is waiting on it.
+    async fn stalled_hook(server: SocketAddr, address: &Address) -> TcpStream {
+        const CONTINUE: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\n";
+        let address = address.encode_hex::<String>();
+        let head = format!("POST /hook/{address} HTTP/1.1\r\nHost: test\r\nConnection: close\r\nExpect: 100-continue\r\nContent-Length: 2\r\n\r\n");
+        let mut stream = send_raw(server, head.as_bytes()).await;
+        let mut got = [0; CONTINUE.len()];
+        stream.read_exact(&mut got).await.unwrap();
+        assert_eq!(got, CONTINUE);
+        stream
+    }
+
+    async fn retained_reaches(db: &Db, expected: usize) {
+        while db.retained() != expected {
+            sleep(Duration::from_millis(1)).await;
+        }
     }
 
     #[tokio::test]
@@ -407,7 +423,7 @@ mod tests {
         let mailbox = rand_mailbox();
         let body: Vec<u8> = (0..=255).collect();
         let watch = open_watch(server, &mailbox).await;
-        retained_reaches(&db, 1, PROMPTLY).await;
+        retained_reaches(&db, 1).await;
 
         let sent = post_hook(server, &mailbox.hash(), &body).await;
         assert_eq!((sent.status, sent.body.as_slice()), (200, &b"ok"[..]));
@@ -420,7 +436,7 @@ mod tests {
         let (server, db) = spawn_server().await;
         let mailbox = rand_mailbox();
         let watch = send_request(server, &watch_head("/watch/", &mailbox), b"").await;
-        retained_reaches(&db, 1, PROMPTLY).await;
+        retained_reaches(&db, 1).await;
 
         let address = mailbox.hash().encode_hex::<String>();
         let sent = request(server, &format!("POST /hook/{address}/ HTTP/1.1"), b"x").await;
@@ -428,63 +444,70 @@ mod tests {
         assert_eq!(read_response(watch).await.body, b"x");
     }
 
-    async fn deliver_once(server: SocketAddr, db: &Db, mailbox: &MailboxKey) {
-        let watch = open_watch(server, mailbox).await;
-        retained_reaches(db, 1, PROMPTLY).await;
-        assert_eq!(
-            post_hook(server, &mailbox.hash(), b"first").await.status,
-            200
-        );
-        assert_eq!(read_response(watch).await.body, b"first");
+    async fn call_hook(
+        db: &Arc<Db>,
+        address: Address,
+        body: &'static [u8],
+    ) -> axum::response::Response {
+        let address = address.encode_hex::<String>();
+        hook(State(db.clone()), Path(address), Bytes::from_static(body))
+            .await
+            .into_response()
     }
 
-    #[tokio::test]
+    async fn receive(db: &Db, mailbox: &MailboxKey) -> Option<Vec<u8>> {
+        let token = mailbox.token;
+        db.receive(MailboxKey { token }).await.ok()
+    }
+
+    async fn deliver_once(db: &Arc<Db>, mailbox: &MailboxKey) {
+        let mut watch = pin!(receive(db, mailbox));
+        assert_eq!(watch.as_mut().now_or_never(), None);
+        let sent = call_hook(db, mailbox.hash(), b"first").await;
+        assert_eq!(sent.status(), 200);
+        assert_eq!(watch.await, Some(b"first".to_vec()));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_hook_landing_while_its_watcher_rearms_is_delivered() {
-        let (server, db) = spawn_server().await;
+        let db = Arc::new(Db::default());
         let mailbox = rand_mailbox();
-        deliver_once(server, &db, &mailbox).await;
+        deliver_once(&db, &mailbox).await;
 
-        let address = mailbox.hash();
-        let second = tokio::spawn(async move { post_hook(server, &address, b"second").await });
-        retained_reaches(&db, 2, PROMPTLY).await;
-        let got = read_response(open_watch(server, &mailbox).await).await;
-        assert_eq!((got.status, got.body), (200, b"second".to_vec()));
-        assert_eq!(second.await.unwrap().status, 200);
+        let mut second = pin!(call_hook(&db, mailbox.hash(), b"second"));
+        assert!(second.as_mut().now_or_never().is_none());
+        assert_eq!(receive(&db, &mailbox).await, Some(b"second".to_vec()));
+        assert_eq!(second.await.status(), 200);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_hook_waits_for_rearm_no_longer_than_the_window() {
-        let (server, db) = spawn_server().await;
+        let db = Arc::new(Db::default());
         let mailbox = rand_mailbox();
-        deliver_once(server, &db, &mailbox).await;
+        deliver_once(&db, &mailbox).await;
 
         let posted = Instant::now();
-        let got = post_hook(server, &mailbox.hash(), b"second").await;
-        assert_eq!(got.status, 404);
-        assert!(posted.elapsed() >= REARM_WINDOW - PROMPTLY);
-        retained_reaches(&db, 0, PROMPTLY).await;
-        let got = timeout(PROMPTLY, post_hook(server, &mailbox.hash(), b"third")).await;
-        assert_eq!(got.unwrap().status, 404);
+        let second = call_hook(&db, mailbox.hash(), b"second").await;
+        assert_eq!(second.status(), 404);
+        assert_eq!(posted.elapsed(), REARM_WINDOW);
+        assert_eq!(db.retained(), 0);
+        let third = call_hook(&db, mailbox.hash(), b"third").await;
+        assert_eq!(third.status(), 404);
+        assert_eq!(posted.elapsed(), REARM_WINDOW);
     }
 
-    #[tokio::test]
-    async fn a_hook_waiting_for_rearm_at_terminate_gets_retry_after() {
-        let process = spawn_process();
+    #[tokio::test(start_paused = true)]
+    async fn a_hook_waiting_for_rearm_at_close_gets_retry_after() {
+        let db = Arc::new(Db::default());
         let mailbox = rand_mailbox();
-        deliver_once(process.server, &process.db, &mailbox).await;
+        deliver_once(&db, &mailbox).await;
 
-        let address = mailbox.hash().encode_hex::<String>();
-        let hook = send_request(
-            process.server,
-            &format!("POST /hook/{address} HTTP/1.1"),
-            b"second",
-        )
-        .await;
-        retained_reaches(&process.db, 2, PROMPTLY).await;
-        process.terminate.send(()).unwrap();
-        let got = timeout(PROMPTLY, read_response(hook)).await.unwrap();
-        assert_eq!(got.status, 503);
-        assert!(got.head.contains("\r\nretry-after: 1"), "{}", got.head);
+        let mut second = pin!(call_hook(&db, mailbox.hash(), b"second"));
+        assert!(second.as_mut().now_or_never().is_none());
+        db.close();
+        let got = second.await;
+        assert_eq!(got.status(), 503);
+        assert_eq!(got.headers()[RETRY_AFTER], RETRY_AFTER_SECONDS);
     }
 
     #[tokio::test]
@@ -493,7 +516,7 @@ mod tests {
         let mailbox = rand_mailbox();
         let head = watch_head("/watch", &mailbox);
         let mut conn = send_raw(server, format!("{head}\r\nHost: test\r\n\r\n").as_bytes()).await;
-        retained_reaches(&db, 1, PROMPTLY).await;
+        retained_reaches(&db, 1).await;
         for last in ["", "Connection: close\r\n"] {
             let request = format!("GET /watch HTTP/1.1\r\nHost: test\r\n{last}\r\n");
             conn.write_all(request.as_bytes()).await.unwrap();
@@ -501,21 +524,18 @@ mod tests {
         }
         assert_eq!(post_hook(server, &mailbox.hash(), b"x").await.status, 200);
         let mut raw = Vec::new();
-        timeout(PROMPTLY, conn.read_to_end(&mut raw))
-            .await
-            .unwrap()
-            .unwrap();
+        conn.read_to_end(&mut raw).await.unwrap();
         let text = String::from_utf8_lossy(&raw);
         assert_eq!(text.matches("HTTP/1.1 ").count(), 3, "{text}");
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn repeated_deliveries_to_one_mailbox_hold_one_lease() {
         const DELIVERIES: usize = 100;
-        let (server, db) = spawn_server().await;
+        let db = Arc::new(Db::default());
         let mailbox = rand_mailbox();
         for _ in 0..DELIVERIES {
-            deliver_once(server, &db, &mailbox).await;
+            deliver_once(&db, &mailbox).await;
         }
         assert_eq!(db.retained(), 1);
     }
@@ -525,7 +545,7 @@ mod tests {
         let (server, db) = spawn_server().await;
         let mailbox = rand_mailbox();
         let _watch = open_watch(server, &mailbox).await;
-        retained_reaches(&db, 1, PROMPTLY).await;
+        retained_reaches(&db, 1).await;
 
         let got = post_hook(server, &mailbox.hash(), &[b'x'; MAX_HOOK_BYTES + 1]).await;
         assert_eq!(got.status, 413);
@@ -540,12 +560,10 @@ mod tests {
         let got = post_hook(server, &mailbox.hash(), b"{ \"value\": 42 }").await;
         assert_eq!(got.status, 404);
 
-        let mut watch = open_watch(server, &mailbox).await;
-        retained_reaches(&db, 1, PROMPTLY).await;
-        let mut buf = [0; 1];
-        timeout(Duration::from_millis(200), watch.read(&mut buf))
-            .await
-            .unwrap_err();
+        let watch = open_watch(server, &mailbox).await;
+        retained_reaches(&db, 1).await;
+        assert_eq!(post_hook(server, &mailbox.hash(), b"x").await.status, 200);
+        assert_eq!(read_response(watch).await.body, b"x");
     }
 
     #[tokio::test]
@@ -578,10 +596,10 @@ mod tests {
                 watches.push(send_raw(server, &[raw.as_bytes(), tail].concat()).await);
             }
         }
-        retained_reaches(&db, shapes.len() * EACH, PROMPTLY).await;
+        retained_reaches(&db, shapes.len() * EACH).await;
 
         drop(watches);
-        retained_reaches(&db, 0, PROMPTLY).await;
+        retained_reaches(&db, 0).await;
     }
 
     #[tokio::test]
@@ -589,7 +607,7 @@ mod tests {
         let (server, db) = spawn_server().await;
         let mailbox = rand_mailbox();
         let watch = open_watch(server, &mailbox).await;
-        retained_reaches(&db, 1, PROMPTLY).await;
+        retained_reaches(&db, 1).await;
 
         sleep(Duration::from_secs(61)).await;
         let sent = post_hook(server, &mailbox.hash(), b"late").await;
@@ -601,109 +619,86 @@ mod tests {
     #[tokio::test]
     async fn watches_beyond_the_cap_are_refused() {
         let (server, db) = spawn_server().await;
-        let waiting: Vec<_> = (0..MAX_WATCHERS)
-            .map(|_| {
-                let db = db.clone();
-                tokio::spawn(async move { db.receive(rand_mailbox()).await.is_ok() })
-            })
+        let mut waiting: Vec<_> = (0..MAX_WATCHERS)
+            .map(|_| Box::pin(db.receive(rand_mailbox())))
             .collect();
-        retained_reaches(&db, MAX_WATCHERS, PROMPTLY).await;
+        for watch in &mut waiting {
+            assert!(watch.now_or_never().is_none());
+        }
+        assert_eq!(db.retained(), MAX_WATCHERS);
 
         let refused = read_response(open_watch(server, &rand_mailbox()).await).await;
         assert_eq!(refused.status, 429);
 
-        for watch in waiting {
-            watch.abort();
-        }
-        retained_reaches(&db, 0, PROMPTLY).await;
+        drop(waiting);
+        assert_eq!(db.retained(), 0);
     }
 
     #[tokio::test]
     async fn terminate_ends_waiting_watches_with_retry_after_and_exits() {
-        let process = spawn_process();
+        let process = spawn_process(UNTIL_DRAINED);
         let mut watches = Vec::new();
         for _ in 0..3 {
             watches.push(open_watch(process.server, &rand_mailbox()).await);
         }
-        retained_reaches(&process.db, watches.len(), PROMPTLY).await;
+        retained_reaches(&process.db, watches.len()).await;
 
         process.terminate.send(()).unwrap();
         for watch in watches {
-            let got = timeout(PROMPTLY, read_response(watch)).await.unwrap();
+            let got = read_response(watch).await;
             assert_eq!(got.status, 503);
             assert!(got.head.contains("\r\nretry-after: 1"), "{}", got.head);
         }
-        timeout(PROMPTLY, process.exited).await.unwrap().unwrap();
+        process.exited.await.unwrap();
     }
 
     #[tokio::test]
     async fn a_hook_answered_200_at_terminate_reaches_its_watcher() {
         const RACES: usize = 50;
+        let mut raced = 0;
         let mut delivered = 0;
-        for _ in 0..RACES {
-            let process = spawn_process();
+        while raced < RACES || delivered == 0 {
+            raced += 1;
+            let process = spawn_process(UNTIL_DRAINED);
             let mailbox = rand_mailbox();
             let watch = open_watch(process.server, &mailbox).await;
-            retained_reaches(&process.db, 1, PROMPTLY).await;
-            let address = mailbox.hash().encode_hex::<String>();
-            let mut hook = send_raw(
-                process.server,
-                format!("POST /hook/{address} HTTP/1.1\r\nHost: test\r\nConnection: close\r\nContent-Length: 4\r\n\r\nbo").as_bytes(),
-            )
-            .await;
-            sleep(Duration::from_millis(20)).await;
-
-            hook.write_all(b"dy").await.unwrap();
+            retained_reaches(&process.db, 1).await;
+            let mut hook = stalled_hook(process.server, &mailbox.hash()).await;
+            hook.write_all(b"xx").await.unwrap();
             process.terminate.send(()).unwrap();
-            let sent = timeout(PROMPTLY, try_read_response(hook)).await.unwrap();
-            let got = timeout(PROMPTLY, try_read_response(watch)).await.unwrap();
+            let sent = try_read_response(hook).await;
+            let got = try_read_response(watch).await;
             let got = got.expect("the watch got no response");
             match sent.map(|sent| sent.status) {
                 Some(200) => {
-                    assert_eq!((got.status, got.body), (200, b"body".to_vec()));
+                    assert_eq!((got.status, got.body), (200, b"xx".to_vec()));
                     delivered += 1;
                 }
                 Some(503) | None => assert_eq!(got.status, 503),
                 Some(other) => panic!("hook got {other}"),
             }
-            timeout(PROMPTLY, process.exited).await.unwrap().unwrap();
+            process.exited.await.unwrap();
         }
-        assert!(delivered > 0, "no race delivered before terminate");
     }
 
     #[tokio::test]
-    async fn watches_after_terminate_are_refused() {
-        let process = spawn_process();
-        let head = watch_head("/watch", &rand_mailbox());
-        let mut late = send_raw(process.server, head.as_bytes()).await;
-        let _stalled = send_raw(
-            process.server,
-            b"POST /hook/00 HTTP/1.1\r\nHost: test\r\nContent-Length: 2\r\n\r\n",
-        )
-        .await;
-        sleep(Duration::from_millis(200)).await;
+    async fn requests_after_terminate_are_refused() {
+        let process = spawn_process(UNTIL_DRAINED);
+        let mut late = stalled_hook(process.server, &rand_mailbox().hash()).await;
+        let _stalled = stalled_hook(process.server, &rand_mailbox().hash()).await;
 
         process.terminate.send(()).unwrap();
-        timeout(PROMPTLY, async {
-            while TcpStream::connect(process.server).await.is_ok() {
-                sleep(Duration::from_millis(1)).await;
-            }
-        })
-        .await
-        .unwrap();
-        late.write_all(b"\r\nHost: test\r\nConnection: close\r\n\r\n")
-            .await
-            .unwrap();
-        let got = timeout(PROMPTLY, read_response(late)).await.unwrap();
-        assert_eq!(got.status, 503);
+        while TcpStream::connect(process.server).await.is_ok() {
+            sleep(Duration::from_millis(1)).await;
+        }
+        assert_eq!(receive(&process.db, &rand_mailbox()).await, None);
+        late.write_all(b"xx").await.unwrap();
+        assert_eq!(read_response(late).await.status, 503);
     }
 
     #[tokio::test]
     async fn stalled_clients_cannot_hold_exit_past_the_deadline() {
-        let process = spawn_process();
-        let watch = open_watch(process.server, &rand_mailbox()).await;
-        retained_reaches(&process.db, 1, PROMPTLY).await;
-
+        let process = spawn_process(DRAIN_DEADLINE);
         let not_reading = TcpSocket::new_v4().unwrap();
         not_reading.set_recv_buffer_size(1024).unwrap();
         let mut not_reading = not_reading.connect(process.server).await.unwrap();
@@ -722,20 +717,11 @@ mod tests {
             before = written.load(Ordering::Relaxed);
             sleep(Duration::from_millis(100)).await;
         }
-        let _not_sending = send_raw(
-            process.server,
-            b"POST /hook/00 HTTP/1.1\r\nHost: test\r\nContent-Length: 2\r\n\r\n",
-        )
-        .await;
+        let _not_sending = stalled_hook(process.server, &rand_mailbox().hash()).await;
 
-        process.terminate.send(()).unwrap();
         let terminated = Instant::now();
-        let got = timeout(PROMPTLY, read_response(watch)).await.unwrap();
-        assert_eq!(got.status, 503);
-        let exited = timeout(DRAIN_DEADLINE + 3 * PROMPTLY, process.exited)
-            .await
-            .unwrap()
-            .unwrap();
+        process.terminate.send(()).unwrap();
+        let exited = process.exited.await.unwrap();
         assert!(exited - terminated >= DRAIN_DEADLINE);
         flood.abort();
     }

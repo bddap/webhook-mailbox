@@ -1,6 +1,7 @@
 mod endpoints;
 mod service;
 
+use endpoints::DRAIN_DEADLINE;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use tokio::net::TcpListener;
 use tokio::signal::unix::{signal, SignalKind};
@@ -11,8 +12,8 @@ const LISTEN: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 80
 async fn main() -> std::io::Result<()> {
     let listener = TcpListener::bind(LISTEN).await?;
     let mut terminate = signal(SignalKind::terminate())?;
-    endpoints::serve(listener, Default::default(), async move {
+    let terminated = async move {
         terminate.recv().await;
-    })
-    .await
+    };
+    endpoints::serve(listener, Default::default(), terminated, DRAIN_DEADLINE).await
 }
